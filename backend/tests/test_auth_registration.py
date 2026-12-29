@@ -74,17 +74,46 @@ class PublicRegistrationTests(unittest.TestCase):
         self.assertTrue(conn.committed)
         self.assertEqual(audit_log.call_args.kwargs["details"]["assigned_roles"], ["security_analyst"])
 
-    def test_privileged_roles_are_inactive_pending_admin_approval(self):
+    def test_registration_rejects_privileged_roles(self):
+        # Service-level guard rejects privileged roles even if constructed
+        # directly (defense in depth beyond the request schema).
+        class _Req:
+            def __init__(self, role):
+                self.role = role
+                self.password = "secure-test-password"
+                self.confirm_password = "secure-test-password"
+
         for role in ("administrator", "team_lead"):
             with self.subTest(role=role):
-                conn, create_user, audit_log, result = self.register(role)
+                conn = FakeConnection()
+                with self.assertRaises(HTTPException) as raised:
+                    auth_service.register(conn, _Req(role), "127.0.0.1")
+                self.assertEqual(raised.exception.status_code, 400)
+                self.assertFalse(conn.committed)
 
-                self.assertEqual(create_user.call_args.kwargs["status"], "inactive")
-                self.assertEqual(conn.cursor_instance.executions[0][1], (role,))
-                self.assertTrue(result["requires_approval"])
-                self.assertEqual(result["status"], "inactive")
-                self.assertTrue(conn.committed)
-                self.assertTrue(audit_log.call_args.kwargs["details"]["approval_required"])
+    def test_registration_schema_rejects_privileged_roles(self):
+        # The request schema itself restricts public registration to security_analyst.
+        for role in ("administrator", "team_lead"):
+            with self.subTest(role=role):
+                with self.assertRaises(ValidationError):
+                    register_request(role)
+
+    def test_admin_assign_privileged_roles_via_user_management(self):
+        # Administrator/team_lead remain assignable via the admin-authorized
+        # user-management path (UserCreate.role_ids), not public registration.
+        from app.models.schemas import RegisterRequest, UserCreate
+
+        # The public registration schema carries no role_ids and cannot express admin/lead.
+        self.assertNotIn("role_ids", RegisterRequest.model_fields)
+        # The admin user-creation schema carries role_ids for privileged assignment.
+        payload = UserCreate(
+            username="admin.created.user",
+            email="admin.created@example.test",
+            full_name="Admin Created",
+            password="secure-test-password",
+            role_ids=[1],  # administrator role id (seeded)
+        )
+        self.assertEqual(payload.role_ids, [1])
 
     def test_registration_rejects_unrecognized_roles(self):
         with self.assertRaises(ValidationError):

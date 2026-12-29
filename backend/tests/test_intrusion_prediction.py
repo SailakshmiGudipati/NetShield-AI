@@ -671,7 +671,13 @@ class IntrusionRouteAccessTests(unittest.TestCase):
         connection = ClearanceConnection()
         app.dependency_overrides[get_current_user] = lambda: user
         app.dependency_overrides[get_db] = lambda: connection
-        with patch("app.main.init_pool"):
+        with patch("app.main.init_pool"), patch(
+            "app.main.get_connection"
+        ), patch("app.main.put_connection"), patch(
+            "app.main.verify_schema", return_value=[]
+        ), patch(
+            "app.main.live_flow_evaluator.start"
+        ):
             with TestClient(app) as client:
                 response = client.get(path)
         return response, connection

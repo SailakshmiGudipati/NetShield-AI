@@ -9,7 +9,7 @@ import shutil
 import tempfile
 import zipfile
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -917,7 +917,7 @@ def _protocol_number(value):
     return FLOW_PROTOCOLS.get(text)
 
 
-def _timestamp(value):
+def parse_packet_timestamp(value):
     if isinstance(value, datetime):
         return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
     if not value:
@@ -939,87 +939,337 @@ def _mean_interarrival(times):
     return float(sum(intervals) / len(intervals))
 
 
-def build_packet_flows(packet_rows, idle_timeout_seconds=FLOW_IDLE_TIMEOUT_SECONDS):
+def _flow_key(state):
+    endpoints = tuple(sorted((
+        (state["source_ip"], int(state["source_port"])),
+        (state["destination_ip"], int(state["destination_port"])),
+    )))
+    return (str(state["capture_id"]), int(state["protocol"]), endpoints)
+
+
+def _restore_active_flows(active_flow_state):
+    active = {}
+    for saved_state in active_flow_state or []:
+        state = dict(saved_state)
+        saved_times = [
+            parse_packet_timestamp(value) for value in state.get("all_times", [])
+        ]
+        state["first_seen"] = parse_packet_timestamp(state.get("first_seen"))
+        state["last_seen"] = parse_packet_timestamp(state.get("last_seen"))
+        if saved_times:
+            if any(value is None for value in saved_times):
+                raise ValueError("Persisted live-flow state contains invalid timestamps.")
+            state["first_seen"] = min(saved_times)
+            state["last_seen"] = max(saved_times)
+        if (
+            state["first_seen"] is None
+            or state["last_seen"] is None
+        ):
+            raise ValueError("Persisted live-flow state contains invalid timestamps.")
+        state["first_direction"] = tuple(
+            (str(endpoint[0]), int(endpoint[1]))
+            for endpoint in state["first_direction"]
+        )
+        state["source_port"] = int(state["source_port"])
+        state["destination_port"] = int(state["destination_port"])
+        state["protocol"] = int(state["protocol"])
+        state["forward_packets"] = int(state["forward_packets"])
+        state["backward_packets"] = int(state["backward_packets"])
+        state["packet_count"] = int(
+            state.get("packet_count")
+            or state["forward_packets"] + state["backward_packets"]
+        )
+        state["first_frame_order"] = int(state.get("first_frame_order") or 0)
+        if state["packet_count"] < 1:
+            raise ValueError("Persisted live-flow state has no packets.")
+        state.pop("all_times", None)
+        active.setdefault(_flow_key(state), []).append(state)
+
+    for states in active.values():
+        states.sort(key=lambda state: (state["first_seen"], state["first_frame_order"]))
+    return active
+
+
+def _restored_active_flow_count(active_flow_state):
+    active = _restore_active_flows(active_flow_state)
+    return sum(len(states) for states in active.values())
+
+
+def _serialize_active_flows(active):
+    serialized = []
+    for _, states in sorted(active.items(), key=lambda item: item[0]):
+        for state in states:
+            serialized.append({
+                **state,
+                "first_seen": state["first_seen"].isoformat(),
+                "last_seen": state["last_seen"].isoformat(),
+                "first_direction": [
+                    list(endpoint) for endpoint in state["first_direction"]
+                ],
+            })
+    return serialized
+
+
+def _merge_flow_states(states):
+    states = sorted(
+        states,
+        key=lambda state: (state["first_seen"], state["first_frame_order"]),
+    )
+    first = states[0]
+    merged = dict(first)
+    merged["last_seen"] = max(state["last_seen"] for state in states)
+    merged["packet_count"] = 0
+    merged["forward_packets"] = 0
+    merged["backward_packets"] = 0
+    for state in states:
+        if state["first_direction"] == first["first_direction"]:
+            merged["forward_packets"] += state["forward_packets"]
+            merged["backward_packets"] += state["backward_packets"]
+        else:
+            merged["forward_packets"] += state["backward_packets"]
+            merged["backward_packets"] += state["forward_packets"]
+        merged["packet_count"] += state["packet_count"]
+    return merged
+
+
+def _packet_flow_state(
+    capture_id,
+    capture_source,
+    protocol,
+    timestamp,
+    frame_number,
+    source_endpoint,
+    destination_endpoint,
+):
+    return {
+        "capture_id": capture_id,
+        "capture_source": capture_source,
+        "protocol": protocol,
+        "first_seen": timestamp,
+        "last_seen": timestamp,
+        "first_frame_order": int(frame_number or 0),
+        "source_ip": source_endpoint[0],
+        "destination_ip": destination_endpoint[0],
+        "source_port": source_endpoint[1],
+        "destination_port": destination_endpoint[1],
+        "first_direction": (source_endpoint, destination_endpoint),
+        "forward_packets": 1,
+        "backward_packets": 0,
+        "packet_count": 1,
+    }
+
+
+def _add_packet_to_active_flow(
+    active,
+    key,
+    timestamp,
+    frame_number,
+    capture_source,
+    protocol,
+    source_endpoint,
+    destination_endpoint,
+    idle_timeout_seconds,
+):
+    packet_state = _packet_flow_state(
+        key[0],
+        capture_source,
+        protocol,
+        timestamp,
+        frame_number,
+        source_endpoint,
+        destination_endpoint,
+    )
+    states = active.setdefault(key, [])
+    matches = _matching_active_flow_states(states, timestamp, idle_timeout_seconds)
+
+    merged = _merge_flow_states([*matches, packet_state])
+    matched_ids = {id(state) for state in matches}
+    remaining = [state for state in states if id(state) not in matched_ids]
+    remaining.append(merged)
+    remaining.sort(key=lambda state: (state["first_seen"], state["first_frame_order"]))
+    active[key] = remaining
+
+
+def _matching_active_flow_states(states, timestamp, idle_timeout_seconds):
+    containing = [
+        state for state in states
+        if state["first_seen"] <= timestamp <= state["last_seen"]
+    ]
+    if containing:
+        return containing[:1]
+
+    left_states = [state for state in states if state["last_seen"] < timestamp]
+    right_states = [state for state in states if state["first_seen"] > timestamp]
+    left = max(left_states, key=lambda state: state["last_seen"], default=None)
+    right = min(right_states, key=lambda state: state["first_seen"], default=None)
+    matches = []
+    if (
+        left is not None
+        and (timestamp - left["last_seen"]).total_seconds()
+        <= idle_timeout_seconds
+    ):
+        matches.append(left)
+    if (
+        right is not None
+        and (right["first_seen"] - timestamp).total_seconds()
+        <= idle_timeout_seconds
+    ):
+        matches.append(right)
+    return matches
+
+
+def _packet_flow_components(row):
+    timestamp = parse_packet_timestamp(row.get("packet_timestamp"))
+    protocol = _protocol_number(row.get("protocol"))
+    source_ip = row.get("source_ip")
+    destination_ip = row.get("destination_ip")
+    capture_id = row.get("capture_id")
+    if (
+        timestamp is None
+        or protocol is None
+        or not source_ip
+        or not destination_ip
+        or not capture_id
+    ):
+        return None
+
+    source_port = row.get("source_port")
+    destination_port = row.get("destination_port")
+    if source_port is None or destination_port is None:
+        return None
+    source_port = int(source_port)
+    destination_port = int(destination_port)
+    if not (1 <= source_port <= 65535 and 1 <= destination_port <= 65535):
+        return None
+
+    source_endpoint = (str(source_ip), source_port)
+    destination_endpoint = (str(destination_ip), destination_port)
+    endpoints = tuple(sorted((source_endpoint, destination_endpoint)))
+    key = (str(capture_id), protocol, endpoints)
+    return (
+        key,
+        timestamp,
+        protocol,
+        source_endpoint,
+        destination_endpoint,
+        row.get("frame_number"),
+        row.get("capture_source"),
+    )
+
+
+def _remove_finalized_active_flows(active, final_states, idle_timeout_seconds):
+    finalized_event_time_watermark = max(
+        (
+            state["last_seen"] + timedelta(seconds=idle_timeout_seconds)
+            for _, state in final_states
+        ),
+        default=None,
+    )
+    flows = []
+    for key, state in final_states:
+        active[key].remove(state)
+        if not active[key]:
+            del active[key]
+        flow = _finish_flow_state(state)
+        if flow is not None:
+            flows.append(flow)
+    flows.sort(key=lambda flow: flow["last_seen"], reverse=True)
+    return flows, finalized_event_time_watermark
+
+
+def _finalize_idle_active_flows(active, idle_before, idle_timeout_seconds):
+    idle_before = parse_packet_timestamp(idle_before)
+    if idle_before is None:
+        raise ValueError("The live-flow idle cutoff must be a valid timestamp.")
+    final_states = [
+        (key, state)
+        for key, states in active.items()
+        for state in states
+        if (idle_before - state["last_seen"]).total_seconds() > idle_timeout_seconds
+    ]
+    return _remove_finalized_active_flows(active, final_states, idle_timeout_seconds)
+
+
+def _finish_flow_state(state):
+    duration_seconds = (state["last_seen"] - state["first_seen"]).total_seconds()
+    if duration_seconds <= 0 or state["packet_count"] < 2:
+        return None
+    duration_microseconds = duration_seconds * 1_000_000
+    packet_count = state["packet_count"]
+    features = {
+        "Destination Port": float(state["destination_port"]),
+        "Protocol": float(state["protocol"]),
+        "Flow Duration": duration_microseconds,
+        "Total Fwd Packets": float(state["forward_packets"]),
+        "Total Backward Packets": float(state["backward_packets"]),
+        "Flow Packets/s": packet_count / duration_seconds,
+        "Flow IAT Mean": duration_microseconds / (packet_count - 1),
+    }
+    feature_values = np.asarray(
+        [features[column] for column in FEATURE_COLUMNS],
+        dtype=np.float64,
+    )
+    if not np.isfinite(feature_values).all():
+        return None
+    identity = (
+        f'{state["capture_id"]}|{state["first_seen"].isoformat()}|'
+        f'{state["source_ip"]}:{state["source_port"]}|'
+        f'{state["destination_ip"]}:{state["destination_port"]}|'
+        f'{state["protocol"]}'
+    )
+    return {
+        "flow_id": hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24],
+        "capture_id": state["capture_id"],
+        "capture_source": state["capture_source"],
+        "source_ip": state["source_ip"],
+        "destination_ip": state["destination_ip"],
+        "source_port": state["source_port"],
+        "destination_port": state["destination_port"],
+        "protocol": state["protocol"],
+        "first_seen": state["first_seen"].isoformat(),
+        "last_seen": state["last_seen"].isoformat(),
+        "packet_count": packet_count,
+        "features": features,
+    }
+
+
+def _aggregate_packet_flows_with_watermark(
+    packet_rows,
+    active_flow_state=None,
+    idle_before=None,
+    finalize_all=False,
+    idle_timeout_seconds=FLOW_IDLE_TIMEOUT_SECONDS,
+):
+    active = _restore_active_flows(active_flow_state)
     packets = []
     unsupported = 0
     for row in packet_rows:
-        timestamp = _timestamp(row.get("packet_timestamp"))
-        protocol = _protocol_number(row.get("protocol"))
-        source_ip = row.get("source_ip")
-        destination_ip = row.get("destination_ip")
-        capture_id = row.get("capture_id")
-        if timestamp is None or protocol is None or not source_ip or not destination_ip or not capture_id:
+        packet_components = _packet_flow_components(row)
+        if packet_components is None:
             unsupported += 1
             continue
-        source_port = row.get("source_port")
-        destination_port = row.get("destination_port")
-        if source_port is None or destination_port is None:
-            unsupported += 1
-            continue
-        source_port = int(source_port)
-        destination_port = int(destination_port)
-        if not (1 <= source_port <= 65535 and 1 <= destination_port <= 65535):
-            unsupported += 1
-            continue
-        source_endpoint = (str(source_ip), source_port)
-        destination_endpoint = (str(destination_ip), destination_port)
-        endpoints = tuple(sorted((source_endpoint, destination_endpoint)))
-        packets.append((
-            str(capture_id),
+        (
+            key,
             timestamp,
             protocol,
             source_endpoint,
             destination_endpoint,
-            endpoints,
-            row.get("frame_number"),
-            row.get("capture_source"),
+            frame_number,
+            capture_source,
+        ) = packet_components
+        packets.append((
+            key[0],
+            timestamp,
+            protocol,
+            source_endpoint,
+            destination_endpoint,
+            key[2],
+            frame_number,
+            capture_source,
         ))
 
     packets.sort(key=lambda item: (item[0], item[1], item[6] or 0))
-    active = {}
     flows = []
-
-    def finish(state):
-        duration_seconds = (state["last_seen"] - state["first_seen"]).total_seconds()
-        if duration_seconds <= 0 or len(state["all_times"]) < 2:
-            return
-        duration_microseconds = duration_seconds * 1_000_000
-        packet_count = state["forward_packets"] + state["backward_packets"]
-        features = {
-            "Destination Port": float(state["destination_port"]),
-            "Protocol": float(state["protocol"]),
-            "Flow Duration": duration_microseconds,
-            "Total Fwd Packets": float(state["forward_packets"]),
-            "Total Backward Packets": float(state["backward_packets"]),
-            "Flow Packets/s": packet_count / duration_seconds,
-            "Flow IAT Mean": _mean_interarrival(state["all_times"]),
-        }
-        feature_values = np.asarray(
-            [features[column] for column in FEATURE_COLUMNS],
-            dtype=np.float64,
-        )
-        if not np.isfinite(feature_values).all():
-            return
-        identity = (
-            f'{state["capture_id"]}|{state["first_seen"].isoformat()}|'
-            f'{state["source_ip"]}:{state["source_port"]}|'
-            f'{state["destination_ip"]}:{state["destination_port"]}|'
-            f'{state["protocol"]}'
-        )
-        flows.append({
-            "flow_id": hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24],
-            "capture_id": state["capture_id"],
-            "capture_source": state["capture_source"],
-            "source_ip": state["source_ip"],
-            "destination_ip": state["destination_ip"],
-            "source_port": state["source_port"],
-            "destination_port": state["destination_port"],
-            "protocol": state["protocol"],
-            "first_seen": state["first_seen"].isoformat(),
-            "last_seen": state["last_seen"].isoformat(),
-            "packet_count": packet_count,
-            "features": features,
-        })
 
     for (
         capture_id,
@@ -1028,70 +1278,225 @@ def build_packet_flows(packet_rows, idle_timeout_seconds=FLOW_IDLE_TIMEOUT_SECON
         source_endpoint,
         destination_endpoint,
         endpoints,
-        _,
+        frame_number,
         capture_source,
     ) in packets:
         key = (capture_id, protocol, endpoints)
-        state = active.get(key)
-        if state is not None and (
-            timestamp - state["last_seen"]
-        ).total_seconds() > idle_timeout_seconds:
-            finish(state)
-            state = None
-        if state is None:
-            state = {
-                "capture_id": capture_id,
-                "capture_source": capture_source,
-                "protocol": protocol,
-                "first_seen": timestamp,
-                "last_seen": timestamp,
-                "source_ip": source_endpoint[0],
-                "destination_ip": destination_endpoint[0],
-                "source_port": source_endpoint[1],
-                "destination_port": destination_endpoint[1],
-                "first_direction": (source_endpoint, destination_endpoint),
-                "forward_packets": 0,
-                "backward_packets": 0,
-                "all_times": [],
-            }
-            active[key] = state
-        state["last_seen"] = timestamp
-        state["all_times"].append(timestamp)
-        if (source_endpoint, destination_endpoint) == state["first_direction"]:
-            state["forward_packets"] += 1
-        else:
-            state["backward_packets"] += 1
+        _add_packet_to_active_flow(
+            active,
+            key,
+            timestamp,
+            frame_number,
+            capture_source,
+            protocol,
+            source_endpoint,
+            destination_endpoint,
+            idle_timeout_seconds,
+        )
 
-    for state in active.values():
-        finish(state)
-    flows.sort(key=lambda flow: flow["last_seen"], reverse=True)
+    if finalize_all:
+        final_states = [
+            (key, state)
+            for key, states in active.items()
+            for state in states
+        ]
+    elif idle_before is not None:
+        idle_before = parse_packet_timestamp(idle_before)
+        if idle_before is None:
+            raise ValueError("The live-flow idle cutoff must be a valid timestamp.")
+        final_states = [
+            (key, state)
+            for key, states in active.items()
+            for state in states
+            if (idle_before - state["last_seen"]).total_seconds() > idle_timeout_seconds
+        ]
+    else:
+        final_states = []
+
+    flows, finalized_event_time_watermark = _remove_finalized_active_flows(
+        active,
+        final_states,
+        idle_timeout_seconds,
+    )
+    return (
+        flows,
+        _serialize_active_flows(active),
+        unsupported,
+        finalized_event_time_watermark,
+    )
+
+
+def _aggregate_packet_flows_with_capacity(
+    packet_rows,
+    active_flow_state,
+    max_active_flows,
+    idle_before,
+    event_time_watermark=None,
+    future_packet_min_timestamp=None,
+    idle_timeout_seconds=FLOW_IDLE_TIMEOUT_SECONDS,
+):
+    if max_active_flows < 1:
+        raise ValueError("The maximum active-flow count must be positive.")
+    active = _restore_active_flows(active_flow_state)
+    active_count = sum(len(states) for states in active.values())
+    unsupported = 0
+    late_packets = 0
+    processed_packets = 0
+    finalized_flows = []
+    finalized_event_time_watermark = None
+    batch_event_time_watermark = event_time_watermark
+    future_packet_min_timestamp = parse_packet_timestamp(
+        future_packet_min_timestamp
+    )
+    remaining_min_timestamps = [None] * (len(packet_rows) + 1)
+    for index in range(len(packet_rows) - 1, -1, -1):
+        packet_components = _packet_flow_components(packet_rows[index])
+        timestamp = (
+            packet_components[1]
+            if packet_components is not None
+            else None
+        )
+        next_minimum = remaining_min_timestamps[index + 1]
+        if timestamp is not None and (
+            batch_event_time_watermark is None
+            or timestamp > batch_event_time_watermark
+        ):
+            remaining_min_timestamps[index] = (
+                timestamp
+                if next_minimum is None
+                else min(timestamp, next_minimum)
+            )
+        else:
+            remaining_min_timestamps[index] = next_minimum
+
+    for index, row in enumerate(packet_rows):
+        timestamp = parse_packet_timestamp(row.get("packet_timestamp"))
+        if (
+            batch_event_time_watermark is not None
+            and timestamp is not None
+            and timestamp <= batch_event_time_watermark
+        ):
+            late_packets += 1
+            processed_packets += 1
+            continue
+
+        packet_components = _packet_flow_components(row)
+        if packet_components is None:
+            unsupported += 1
+            processed_packets += 1
+            continue
+
+        (
+            key,
+            timestamp,
+            protocol,
+            source_endpoint,
+            destination_endpoint,
+            frame_number,
+            capture_source,
+        ) = packet_components
+        if active_count >= max_active_flows:
+            pending_minimum = remaining_min_timestamps[index]
+            if future_packet_min_timestamp is not None:
+                pending_minimum = (
+                    future_packet_min_timestamp
+                    if pending_minimum is None
+                    else min(pending_minimum, future_packet_min_timestamp)
+                )
+            idle_cutoff = pending_minimum or idle_before
+            finalized, watermark = _finalize_idle_active_flows(
+                active,
+                idle_cutoff,
+                idle_timeout_seconds,
+            )
+            finalized_flows.extend(finalized)
+            active_count = sum(len(states) for states in active.values())
+            if watermark is not None:
+                finalized_event_time_watermark = max(
+                    watermark,
+                    finalized_event_time_watermark or watermark,
+                )
+                event_time_watermark = max(
+                    event_time_watermark or watermark,
+                    watermark,
+                )
+
+        matches = _matching_active_flow_states(
+            active.get(key, []),
+            timestamp,
+            idle_timeout_seconds,
+        )
+        resulting_count = active_count + 1 - len(matches)
+        if resulting_count > max_active_flows:
+            break
+
+        _add_packet_to_active_flow(
+            active,
+            key,
+            timestamp,
+            frame_number,
+            capture_source,
+            protocol,
+            source_endpoint,
+            destination_endpoint,
+            idle_timeout_seconds,
+        )
+        active_count = resulting_count
+        processed_packets += 1
+
+    return (
+        finalized_flows,
+        _serialize_active_flows(active),
+        unsupported,
+        late_packets,
+        processed_packets,
+        finalized_event_time_watermark,
+    )
+
+
+def aggregate_packet_flows(
+    packet_rows,
+    active_flow_state=None,
+    idle_before=None,
+    finalize_all=False,
+    idle_timeout_seconds=FLOW_IDLE_TIMEOUT_SECONDS,
+):
+    flows, active_state, unsupported, _ = _aggregate_packet_flows_with_watermark(
+        packet_rows,
+        active_flow_state=active_flow_state,
+        idle_before=idle_before,
+        finalize_all=finalize_all,
+        idle_timeout_seconds=idle_timeout_seconds,
+    )
+    return flows, active_state, unsupported
+
+
+def aggregate_packet_flows_with_watermark(
+    packet_rows,
+    active_flow_state=None,
+    idle_before=None,
+    finalize_all=False,
+    idle_timeout_seconds=FLOW_IDLE_TIMEOUT_SECONDS,
+):
+    return _aggregate_packet_flows_with_watermark(
+        packet_rows,
+        active_flow_state=active_flow_state,
+        idle_before=idle_before,
+        finalize_all=finalize_all,
+        idle_timeout_seconds=idle_timeout_seconds,
+    )
+
+
+def build_packet_flows(packet_rows, idle_timeout_seconds=FLOW_IDLE_TIMEOUT_SECONDS):
+    flows, _, unsupported = aggregate_packet_flows(
+        packet_rows,
+        finalize_all=True,
+        idle_timeout_seconds=idle_timeout_seconds,
+    )
     return flows, unsupported
 
 
-def predict_packet_flows(packet_rows, directory: Path | None = None, limit: int = 100):
-    loaded = load_model_bundle(directory)
-    if loaded is None:
-        raise ModelNotReadyError(
-            "No CICIDS2017 schema-v2 baseline is trained. Place the approved "
-            "Kaggle archive outside the repository and run the documented "
-            "training command."
-        )
-    bundle, metadata = loaded
-    flows, unsupported_packets = build_packet_flows(packet_rows)
-    if not flows:
-        return {
-            "items": [],
-            "total_flows": 0,
-            "returned_flows": 0,
-            "analytics": _prediction_analytics([]),
-            "model_version": metadata.get("model_version"),
-            "unsupported_packets": unsupported_packets,
-            "probability_scope": "cicids2017_benchmark_estimate",
-            "local_validation": "not_validated",
-            "risk_threshold_status": metadata.get("risk_threshold_status", "pending_review"),
-            "predictions_persisted": False,
-        }
-
+def _score_flow_records(flows, bundle, metadata):
     matrix = np.asarray(
         [
             [flow["features"][column] for column in FEATURE_COLUMNS]
@@ -1121,6 +1526,75 @@ def predict_packet_flows(packet_rows, directory: Path | None = None, limit: int 
             "risk_category": category,
         })
     results.sort(key=lambda result: result["attack_probability"], reverse=True)
+    return results
+
+
+def _threshold_policy_version(metadata):
+    thresholds = metadata.get("risk_thresholds")
+    if (
+        metadata.get("risk_threshold_status") != "owner_reviewed"
+        or not isinstance(thresholds, dict)
+        or not {"low_max", "high_min"}.issubset(thresholds)
+    ):
+        return "pending-threshold-approval"
+    policy = json.dumps(
+        {
+            "low_max": float(thresholds["low_max"]),
+            "high_min": float(thresholds["high_min"]),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    digest = hashlib.sha256(policy.encode("utf-8")).hexdigest()[:16]
+    return f"risk-thresholds-v1-{digest}"
+
+
+def score_finalized_flows(flows, directory: Path | None = None):
+    loaded = load_model_bundle(directory)
+    if loaded is None:
+        raise ModelNotReadyError(
+            "No CICIDS2017 schema-v2 baseline is trained. Place the approved "
+            "Kaggle archive outside the repository and run the documented "
+            "training command."
+        )
+    bundle, metadata = loaded
+    return {
+        "items": _score_flow_records(flows, bundle, metadata),
+        "model_version": metadata.get("model_version"),
+        "probability_scope": "cicids2017_benchmark_estimate",
+        "local_validation": metadata.get("local_validation", "not_validated"),
+        "risk_threshold_status": metadata.get("risk_threshold_status", "pending_review"),
+        "threshold_policy_version": _threshold_policy_version(metadata),
+        "predictions_persisted": False,
+    }
+
+
+def predict_packet_flows(packet_rows, directory: Path | None = None, limit: int = 100):
+    loaded = load_model_bundle(directory)
+    if loaded is None:
+        raise ModelNotReadyError(
+            "No CICIDS2017 schema-v2 baseline is trained. Place the approved "
+            "Kaggle archive outside the repository and run the documented "
+            "training command."
+        )
+    bundle, metadata = loaded
+    flows, unsupported_packets = build_packet_flows(packet_rows)
+    if not flows:
+        return {
+            "items": [],
+            "total_flows": 0,
+            "returned_flows": 0,
+            "analytics": _prediction_analytics([]),
+            "model_version": metadata.get("model_version"),
+            "unsupported_packets": unsupported_packets,
+            "probability_scope": "cicids2017_benchmark_estimate",
+            "local_validation": "not_validated",
+            "risk_threshold_status": metadata.get("risk_threshold_status", "pending_review"),
+            "predictions_persisted": False,
+        }
+
+    results = _score_flow_records(flows, bundle, metadata)
     returned = results[:limit]
     return {
         "items": returned,
@@ -1197,7 +1671,7 @@ def _prediction_analytics(results):
         protocol_summary["risk_sum"] += risk_score
         protocol_summary["packet_count"] += int(flow["packet_count"])
 
-        timestamp = _timestamp(flow.get("last_seen"))
+        timestamp = parse_packet_timestamp(flow.get("last_seen"))
         if timestamp is not None:
             day = timestamp.astimezone(timezone.utc).replace(
                 hour=0, minute=0, second=0, microsecond=0

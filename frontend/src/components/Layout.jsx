@@ -2,6 +2,8 @@ import { useState } from 'react'
 import { NavLink, Outlet, useNavigate } from 'react-router-dom'
 import {
   Activity,
+  BarChart3,
+  BrainCircuit,
   ClipboardList,
   LayoutDashboard,
   LogOut,
@@ -20,8 +22,11 @@ import { useAuth } from '../context/AuthContext'
 const NAV_ITEMS = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard, permission: 'dashboard.view', end: true },
   { to: '/traffic', label: 'Traffic Monitor', icon: RadioTower, permission: 'network.view' },
+  { to: '/analytics', label: 'Analytics Dashboard', icon: BarChart3, permission: 'network.view' },
   { to: '/anomaly-detection', label: 'Anomaly Detection', icon: Activity, permission: 'network.view' },
   { to: '/intrusion-prediction', label: 'Intrusion Prediction', icon: Activity, permission: 'network.view' },
+  { to: '/ai-detection', label: 'AI Detection', icon: BrainCircuit, permission: 'network.view' },
+  { to: '/alert-management', label: 'Alert Management', icon: ClipboardList, permission: 'alerts.view' },
   { to: '/users', label: 'User Management', icon: Users, permission: 'users.view' },
   { to: '/roles', label: 'Roles & Permissions', icon: ShieldCheck, permission: 'roles.view' },
   { to: '/teams', label: 'Team Management', icon: UsersRound, permission: 'teams.view' },

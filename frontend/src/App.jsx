@@ -12,9 +12,12 @@ import AuditLogs from './pages/AuditLogs.jsx'
 import Profile from './pages/Profile.jsx'
 import ChangePassword from './pages/ChangePassword.jsx'
 import TrafficMonitor from './pages/TrafficMonitor.jsx'
+import AnalyticsDashboard from './pages/AnalyticsDashboard.jsx'
 import Alerts from './pages/Alerts.jsx'
+import AlertManagement from './pages/AlertManagement.jsx'
 import AnomalyDetection from './pages/AnomalyDetection.jsx'
 import IntrusionPrediction from './pages/IntrusionPrediction.jsx'
+import AIDetection from './pages/AIDetection.jsx'
 
 function App() {
   const { user, loading } = useAuth()
@@ -48,8 +51,11 @@ function App() {
         <Route path="/profile" element={<Profile />} />
         <Route path="/change-password" element={<ChangePassword />} />
         <Route path="/traffic" element={<ProtectedRoute permission="network.view"><TrafficMonitor /></ProtectedRoute>} />
+        <Route path="/analytics" element={<ProtectedRoute permission="network.view"><AnalyticsDashboard /></ProtectedRoute>} />
         <Route path="/anomaly-detection" element={<ProtectedRoute permission="network.view"><AnomalyDetection /></ProtectedRoute>} />
         <Route path="/intrusion-prediction" element={<ProtectedRoute permission="network.view"><IntrusionPrediction /></ProtectedRoute>} />
+        <Route path="/ai-detection" element={<ProtectedRoute permission="network.view"><AIDetection /></ProtectedRoute>} />
+        <Route path="/alert-management" element={<ProtectedRoute permission="alerts.view"><AlertManagement /></ProtectedRoute>} />
         <Route
           path="/alerts"
           element={

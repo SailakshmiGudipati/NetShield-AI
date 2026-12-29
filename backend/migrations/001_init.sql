@@ -128,9 +128,19 @@ ON CONFLICT (permission_code) DO NOTHING;
 
 -- ---------- Seed: Role -> Permission mapping ----------
 
--- Administrator: all permissions
+-- Administrator: all Module 1 permissions defined above. The list is
+-- explicit (not dynamically derived from every permission row) so that
+-- rerunning this migration after later migrations cannot grant
+-- permissions that those migrations intentionally restrict to other roles.
 INSERT INTO role_permissions (role_id, permission_id)
-SELECT r.id, p.id FROM roles r CROSS JOIN permissions p
+SELECT r.id, p.id FROM roles r
+JOIN permissions p ON p.permission_code IN (
+    'dashboard.view', 'profile.manage',
+    'users.view', 'users.create', 'users.update', 'users.activate', 'users.assign_roles',
+    'roles.view', 'roles.manage',
+    'teams.view', 'teams.create', 'teams.update', 'teams.delete', 'teams.manage_members',
+    'audit.view'
+)
 WHERE r.role_name = 'administrator'
 ON CONFLICT DO NOTHING;
 

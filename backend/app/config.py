@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Resolve .env relative to this file (backend/.env) so the backend works
@@ -32,6 +33,8 @@ class Settings(BaseSettings):
     DETECTION_PORT_CONCENTRATION_THRESHOLD: int = 20
     DETECTION_PORT_CONCENTRATION_WINDOW_SECONDS: int = 60
     DETECTION_ALERT_COOLDOWN_MINUTES: int = 15
+    MODULE5_LIVE_EVALUATOR_ENABLED: bool = False
+    MODULE5_MAX_ACTIVE_FLOWS_PER_CAPTURE: int = Field(default=10_000, gt=0)
 
 
 settings = Settings()

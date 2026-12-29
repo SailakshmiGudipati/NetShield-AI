@@ -1,7 +1,8 @@
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response, Request
 from fastapi.responses import StreamingResponse
-from typing import Literal
+from typing import Annotated, Literal
+from pydantic import IPvAnyAddress
 from .. import database
 from ..dependencies import (
     CurrentUser,
@@ -455,10 +456,21 @@ def dismiss_suspicious_report(
 def alerts(
     severity: Literal["informational", "low", "medium", "high"] | None = None,
     status: Literal["open", "acknowledged", "resolved"] | None = None,
-    rule_name: str | None = Query(default=None, max_length=100),
+    rule_name: Annotated[str | None, Query(max_length=100)] = None,
     capture_source: Literal["historical_import", "live_capture"] | None = None,
-    page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=50, ge=1, le=500),
+    source_ip: IPvAnyAddress | None = None,
+    destination_ip: IPvAnyAddress | None = None,
+    search: Annotated[str | None, Query(max_length=200)] = None,
+    sort_by: Literal[
+        "detected_at",
+        "source_ip",
+        "destination_ip",
+        "severity",
+        "rule_name",
+    ] = "detected_at",
+    sort_order: Literal["asc", "desc"] = "desc",
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=500)] = 50,
     user: CurrentUser = Depends(ALERT_VIEW),
     conn=Depends(get_db),
 ):
@@ -466,10 +478,15 @@ def alerts(
         conn,
         severity,
         status,
-        rule_name,
+        rule_name.strip() if rule_name and rule_name.strip() else None,
         capture_source,
         page,
         page_size,
+        str(source_ip) if source_ip is not None else None,
+        str(destination_ip) if destination_ip is not None else None,
+        search.strip() if search and search.strip() else None,
+        sort_by=sort_by,
+        sort_order=sort_order,
     )
 
 

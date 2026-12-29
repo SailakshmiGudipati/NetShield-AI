@@ -68,7 +68,7 @@ def insert_test_packets(connection, capture_id, count, port_spread, capture_sour
                 port = 8000 + (index % port_spread)
                 import_key = f"{capture_id}-{index}-{uuid.uuid4()}"
                 rows.append((
-                    datetime.now(timezone.utc).replace(tzinfo=None),
+                    datetime.now(timezone.utc),
                     "192.0.2.44",
                     "198.51.100.20",
                     443,

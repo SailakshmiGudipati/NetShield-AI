@@ -33,6 +33,8 @@ def to_int(value):
 
 def make_import_key(capture_id, frame_number, packet_time, source_ip, destination_ip,
                    source_port, destination_port, protocol, packet_size, legacy_id=None):
+    if packet_time.tzinfo is not None:
+        packet_time = packet_time.astimezone(timezone.utc).replace(tzinfo=None)
     if legacy_id is not None:
         payload = (
             f"legacy_packet_data_csv|{legacy_id}|{packet_time.strftime('%Y-%m-%d %H:%M:%S.%f')}|"
@@ -64,7 +66,7 @@ def main():
 
             packet_time = datetime.fromtimestamp(
                 float(timestamp), tz=timezone.utc
-            ).replace(tzinfo=None)
+            )
 
             source_ip = get_value(row, "ip.src", "ipv6.src")
             destination_ip = get_value(row, "ip.dst", "ipv6.dst")

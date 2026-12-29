@@ -87,7 +87,7 @@ class CaptureManager:
                     "id": session["id"],
                     "interface_id": session["interface_id"],
                     "interface_name": session["interface_name"],
-                    "started_at": session["started_at"].isoformat(),
+                    "started_at": session["started_at"].replace(tzinfo=None).isoformat(),
                     "packets_received": session["packets_received"],
                     "packets_inserted": session["packets_inserted"],
                     "packets_dropped": session["packets_dropped"],
@@ -119,7 +119,7 @@ class CaptureManager:
                 )
 
             session_id = str(uuid.uuid4())
-            started_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            started_at = datetime.now(timezone.utc)
             packet_queue = queue.Queue(maxsize=self.max_queue_size)
             running = threading.Event()
             running.set()
@@ -208,7 +208,7 @@ class CaptureManager:
         from scapy.layers.inet import IP, TCP, UDP, ICMP
         from scapy.layers.inet6 import IPv6
 
-        timestamp = datetime.now(timezone.utc).replace(tzinfo=None)
+        timestamp = datetime.now(timezone.utc)
         source_ip = None
         destination_ip = None
         source_port = None
@@ -245,7 +245,7 @@ class CaptureManager:
         frame_number = session["packets_received"] + 1
         import_key = hashlib.md5(
             (
-                f"{session['id']}|{frame_number}|{timestamp.isoformat()}|"
+                f"{session['id']}|{frame_number}|{timestamp.replace(tzinfo=None).isoformat()}|"
                 f"{source_ip or ''}|{destination_ip or ''}|"
                 f"{source_port or ''}|{destination_port or ''}|"
                 f"{protocol}|{packet_size or ''}"

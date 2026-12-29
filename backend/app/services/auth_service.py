@@ -174,13 +174,23 @@ def register(conn, data, ip: str | None):
             detail="Password and confirmation password do not match",
         )
 
-    role_name = {
-        "administrator": "administrator",
-        "team_lead": "team_lead",
-        "security_analyst": "security_analyst",
-    }[data.role]
-    requires_approval = role_name != "security_analyst"
-    account_status = "inactive" if requires_approval else "active"
+    # Public self-registration is restricted to the least-privilege analyst role.
+    # Administrator and team_lead must be assigned through administrator-authorized
+    # user-management operations (POST /users or PUT /users/{id}/roles) and then
+    # approved/activated (with team assignment for team_lead) there.
+    if data.role != "security_analyst":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "Self-registration is limited to the security_analyst role. "
+                "Administrator and team_lead accounts must be created or assigned "
+                "by an administrator."
+            ),
+        )
+
+    role_name = "security_analyst"
+    requires_approval = False
+    account_status = "active"
 
     try:
         user_id = user_repo.create_user(

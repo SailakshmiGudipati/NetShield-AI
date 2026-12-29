@@ -16,3 +16,25 @@ dist/
 Thumbs.db
 .idea/
 .vscode/
+
+# Local database backups
+*.dump
+*.backup
+*.bak
+
+# Local datasets
+/packet_data.csv
+
+# Temporary test output
+/backend/tmp*.txt
+
+# Environment-specific secrets
+.env.*
+!.env.example
+
+# Python test artifacts
+.pytest_cache/
+.coverage
+
+# All local Python virtual environments
+.venv*/

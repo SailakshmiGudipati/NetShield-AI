@@ -284,17 +284,76 @@ def evaluate_packets(
     }
 
 
-def list_alerts(conn, severity, status_filter, rule_name, capture_source, page, page_size):
+ALERT_SORT_EXPRESSIONS = {
+    "detected_at": "detected_at",
+    "source_ip": "source_ip",
+    "destination_ip": "destination_ip",
+    "severity": (
+        "CASE severity "
+        "WHEN 'informational' THEN 1 "
+        "WHEN 'low' THEN 2 "
+        "WHEN 'medium' THEN 3 "
+        "WHEN 'high' THEN 4 "
+        "ELSE 0 END"
+    ),
+    "rule_name": "rule_name",
+}
+ALERT_SORT_DIRECTIONS = {"asc": "ASC", "desc": "DESC"}
+
+
+def list_alerts(
+    conn,
+    severity,
+    status_filter,
+    rule_name,
+    capture_source,
+    page,
+    page_size,
+    source_ip=None,
+    destination_ip=None,
+    search=None,
+    sort_by="detected_at",
+    sort_order="desc",
+):
+    if sort_by not in ALERT_SORT_EXPRESSIONS or sort_order not in ALERT_SORT_DIRECTIONS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid alert sort option",
+        )
+    sort_expr = ALERT_SORT_EXPRESSIONS[sort_by]
+    direction_sql = ALERT_SORT_DIRECTIONS[sort_order]
+    nulls_sql = " NULLS LAST" if sort_by in {"source_ip", "destination_ip"} else ""
+    order_sql = f"ORDER BY {sort_expr} {direction_sql}{nulls_sql}, id {direction_sql}"
+
     where = []
     params = []
     if severity:
-        where.append("severity = %s"); params.append(severity)
+        where.append("severity = %s")
+        params.append(severity)
     if status_filter:
-        where.append("status = %s"); params.append(status_filter)
+        where.append("status = %s")
+        params.append(status_filter)
     if rule_name:
-        where.append("rule_name = %s"); params.append(rule_name)
+        where.append("rule_name = %s")
+        params.append(rule_name)
     if capture_source:
-        where.append("capture_source = %s"); params.append(capture_source)
+        where.append("capture_source = %s")
+        params.append(capture_source)
+    if source_ip:
+        where.append("source_ip = %s")
+        params.append(source_ip)
+    if destination_ip:
+        where.append("destination_ip = %s")
+        params.append(destination_ip)
+    if search:
+        where.append(
+            """(
+                strpos(lower(COALESCE(rule_name, '')), lower(%s)) > 0
+                OR strpos(lower(COALESCE(source_ip, '')), lower(%s)) > 0
+                OR strpos(lower(COALESCE(destination_ip, '')), lower(%s)) > 0
+            )"""
+        )
+        params.extend([search, search, search])
     where_sql = "WHERE " + " AND ".join(where) if where else ""
 
     with conn.cursor() as cursor:
@@ -307,10 +366,10 @@ def list_alerts(conn, severity, status_filter, rule_name, capture_source, page, 
             f"""
             SELECT * FROM network_alerts
             {where_sql}
-            ORDER BY detected_at DESC, id DESC
-            LIMIT {page_size} OFFSET {(page - 1) * page_size}
+            {order_sql}
+            LIMIT %s OFFSET %s
             """,
-            params if params else None,
+            [*params, page_size, (page - 1) * page_size],
         )
         items = [_serialize_alert(row) for row in cursor.fetchall()]
     return {"items": items, "total": total, "page": page, "page_size": page_size}

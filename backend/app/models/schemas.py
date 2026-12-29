@@ -2,7 +2,7 @@ import ipaddress
 import re
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, BeforeValidator, Field, field_validator
+from pydantic import BaseModel, BeforeValidator, Field, StrictBool, field_validator
 
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 
@@ -32,7 +32,10 @@ class RegisterRequest(BaseModel):
     email: EmailAddress
     password: str = Field(min_length=8, max_length=255)
     confirm_password: str = Field(min_length=8, max_length=255)
-    role: str = Field(default="security_analyst", pattern=r"^(administrator|team_lead|security_analyst)$")
+    # Public self-registration is restricted to the least-privilege analyst role.
+    # Administrator and team_lead are assignable only through administrator-
+    # authorized user-management operations (POST /users, PUT /users/{id}/roles).
+    role: str = Field(default="security_analyst", pattern=r"^security_analyst$")
 
 
 class ChangePasswordRequest(BaseModel):
@@ -150,3 +153,41 @@ class ReportDismiss(BaseModel):
             if not value:
                 raise ValueError("A dismissal reason is required")
         return value
+
+
+# ---------- Alert Management ----------
+
+class IncidentCreate(BaseModel):
+    reason: str = Field(min_length=1, max_length=4000)
+    purpose: str = Field(min_length=1, max_length=4000)
+
+    @field_validator("reason", "purpose", mode="before")
+    @classmethod
+    def trim_incident_text(cls, value):
+        if isinstance(value, str):
+            value = value.strip()
+            if not value:
+                raise ValueError("This field must not be blank")
+        return value
+
+
+class IncidentStatusUpdate(BaseModel):
+    status: Literal["Open", "In Progress", "Closed"]
+
+
+class InvestigationNoteCreate(BaseModel):
+    note: str = Field(min_length=1, max_length=4000)
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def trim_required_note(cls, value):
+        if isinstance(value, str):
+            value = value.strip()
+            if not value:
+                raise ValueError("An investigation note is required")
+        return value
+
+
+class NotificationPreferencesUpdate(BaseModel):
+    email_enabled: StrictBool
+    sms_enabled: StrictBool
