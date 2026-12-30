@@ -1,1 +1,13 @@
-backend/migrations/*.sql text eol=crlf
+backend/migrations/001_init.sql text eol=lf
+backend/migrations/001b_network_packets_base.sql text eol=lf
+backend/migrations/002_packet_analysis.sql text eol=crlf
+backend/migrations/003_module2_permissions.sql text eol=crlf
+backend/migrations/004_live_capture.sql text eol=crlf
+backend/migrations/005_network_alerts.sql text eol=crlf
+backend/migrations/006_security_clearance.sql text eol=crlf
+backend/migrations/007_suspicious_activity_reports.sql text eol=crlf
+backend/migrations/008_module5_alert_management.sql text eol=crlf
+backend/migrations/009_module5_prediction_alerts.sql text eol=crlf
+backend/migrations/010_module5_incident_management.sql text eol=crlf
+backend/migrations/011_module5_notifications.sql text eol=crlf
+backend/migrations/012_module5_per_capture_evaluator_cursor.sql text eol=lf
